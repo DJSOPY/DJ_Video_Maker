@@ -232,8 +232,16 @@ djvm_update_ytdlp(){
             *) age=99 ;;
         esac
         if [ "$age" -ge 2 ]; then
-            if [ ! -x "$DJVM_BIN/yt-dlp" ] || [ "$("$DJVM_BIN/yt-dlp" --version 2>/dev/null)" = "$cur" ] \
-               || [ $(( $(date +%s) - $(stat -f %m "$DJVM_BIN/yt-dlp" 2>/dev/null || echo 0) )) -gt 1209600 ]; then
+            # 単体版（ツール本体が nightly を置く場所と同じ）がまだ新しければ触らない
+            local sv sage=99
+            sv="$("$DJVM_BIN/yt-dlp" --version 2>/dev/null)"
+            case "$sv" in
+                [0-9][0-9][0-9][0-9].[0-9]*.*)
+                    sy="${sv%%.*}"; sm="${sv#*.}"; sm="${sm%%.*}"
+                    sage=$(( (10#$(date +%Y) * 12 + 10#$(date +%m)) - (10#$sy * 12 + 10#$sm) ))
+                    ;;
+            esac
+            if [ "$sage" -ge 2 ]; then
                 djvm_install_static_ytdlp >/dev/null 2>&1
             fi
         fi

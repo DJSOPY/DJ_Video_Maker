@@ -303,8 +303,16 @@ _YTDLP_UPDATE_TRIED = False
 #   Python 3.11 以上が必要）、4か月以上古いまま残っていた。
 #   そこで Python に頼らない単体版（yt-dlp_macos・公式配布）を ~/.dj_video_maker/bin に置き、
 #   入っている yt-dlp のうち「いちばん新しい方」を使うようにする。
-_STATIC_YTDLP = CONFIG_DIR / "bin" / "yt-dlp"
-_STATIC_YTDLP_URL = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_macos"
+#   ★2026-11-28 さらに nightly（毎日の開発版）を使う。YouTube の仕様変更への修正が
+#   正式版より数日早く届く。nightly 自体に不具合があった時は正式版に切り替えて再試行する。
+_STATIC_YTDLP = CONFIG_DIR / "bin" / "yt-dlp"            # nightly（単体版）
+_STATIC_YTDLP_URL = ("https://github.com/yt-dlp/yt-dlp-nightly-builds/releases/latest/"
+                     "download/yt-dlp_macos")
+_STABLE_YTDLP = CONFIG_DIR / "bin" / "yt-dlp-stable"     # 予備の正式版（単体版）
+_STABLE_YTDLP_URL = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_macos"
+_YTDLP_NIGHTLY_LAG_DAYS = 3        # 普段は「最新nightlyより3日以上古い」時だけ入れ替える
+_YTDLP_FORCE = None                # 正式版に切り替えた時の固定先
+_YTDLP_STABLE_TRIED = False
 _YTDLP_EXE = None
 _YTDLP_EXE_VER = ""
 _YTDLP_PREFLIGHT_DONE = False
@@ -331,6 +339,11 @@ def _ytdlp_exe(refresh=False):
     global _YTDLP_EXE, _YTDLP_EXE_VER
     if _YTDLP_EXE and not refresh:
         return _YTDLP_EXE
+    if _YTDLP_FORCE:
+        _YTDLP_EXE = _YTDLP_FORCE
+        _YTDLP_EXE_VER = _ytdlp_ver_of(_YTDLP_FORCE)
+        os.environ["DJVM_YTDLP"] = _YTDLP_EXE
+        return _YTDLP_EXE
     import shutil as _sh
     cands = []
     p = _sh.which("yt-dlp")
@@ -354,37 +367,51 @@ def _ytdlp_exe(refresh=False):
 
 
 def _latest_ytdlp_tag():
-    """GitHub の最新リリース番号（例 2026.11.23）。分からなければ ""。"""
+    """最新 nightly の版（例 2026.11.27.233512）。分からなければ ""。"""
     try:
         r = subprocess.run(["curl", "-sI", "-m", "10",
-                            "https://github.com/yt-dlp/yt-dlp/releases/latest"],
+                            "https://github.com/yt-dlp/yt-dlp-nightly-builds/releases/latest"],
                            capture_output=True, text=True, timeout=20)
         m = re.search(r"(?im)^location:.*/tag/([0-9][0-9.]*)", r.stdout or "")
         if m:
-            return m.group(1).strip()
+            return m.group(1).strip().rstrip(".")
     except Exception:
         pass
-    # 予備: PyPI の公開版（GitHubと同時に出る）
+    # 予備: PyPI（nightly は「2026.11.27.233512.dev0」の形で載る）
     try:
         r = subprocess.run(["curl", "-s", "-m", "10", "https://pypi.org/pypi/yt-dlp/json"],
                            capture_output=True, text=True, timeout=20)
-        v = str((json.loads(r.stdout or "{}").get("info") or {}).get("version") or "")
-        return v if re.match(r"^\d{4}\.\d{1,2}\.\d{1,2}$", v) else ""
+        d = json.loads(r.stdout or "{}")
+        vs = [re.sub(r"\.dev\d+$", "", k) for k, files in (d.get("releases") or {}).items()
+              if files and re.match(r"^\d{4}\.\d{1,2}\.\d{1,2}(\.\d+)?(\.dev\d+)?$", k)]
+        return max(vs, key=_ytdlp_ver_key) if vs else ""
     except Exception:
         return ""
 
 
-def _install_static_ytdlp():
-    """公式の単体版 yt-dlp を ~/.dj_video_maker/bin/yt-dlp に置く。成功したら版を返す。"""
+def _ytdlp_days(v):
+    """版の日付（日数）。不明なら None。"""
+    try:
+        import datetime as _dt
+        y, m, d = (int(x) for x in str(v).split(".")[:3])
+        return _dt.date(y, m, d).toordinal()
+    except Exception:
+        return None
+
+
+def _install_static_ytdlp(url=None, dest=None):
+    """公式の単体版 yt-dlp を置く（既定: nightly → ~/.dj_video_maker/bin/yt-dlp）。成功したら版を返す。"""
     if sys.platform != "darwin":
         return ""
-    tmp = _STATIC_YTDLP.with_name("yt-dlp.tmp")
+    url = url or _STATIC_YTDLP_URL
+    dest = Path(dest or _STATIC_YTDLP)
+    tmp = dest.with_name(dest.name + ".tmp")
     try:
-        _STATIC_YTDLP.parent.mkdir(parents=True, exist_ok=True)
+        dest.parent.mkdir(parents=True, exist_ok=True)
         if tmp.exists():
             tmp.unlink()
         r = subprocess.run(["curl", "-fsSL", "--retry", "2", "-m", "300",
-                            "-o", str(tmp), _STATIC_YTDLP_URL],
+                            "-o", str(tmp), url],
                            capture_output=True, text=True, timeout=330)
         if r.returncode != 0 or not tmp.is_file() or tmp.stat().st_size < 5_000_000:
             raise RuntimeError((r.stderr or "").strip()[-200:] or "download failed")
@@ -403,7 +430,7 @@ def _install_static_ytdlp():
             v = _ytdlp_ver_of(tmp)
         if not v:
             raise RuntimeError("起動できませんでした")
-        os.replace(str(tmp), str(_STATIC_YTDLP))
+        os.replace(str(tmp), str(dest))
         return v
     except Exception as e:
         print(f"     （yt-dlp 単体版の取得に失敗: {e}）")
@@ -416,37 +443,48 @@ def _install_static_ytdlp():
 
 
 def _update_ytdlp_now(target=""):
-    """yt-dlp をその場で更新する（1回の実行につき1回だけ）。新しくなったら True。"""
+    """yt-dlp を最新 nightly に入れ替える（1回の実行につき1回だけ）。新しくなったら True。"""
     global _YTDLP_UPDATE_TRIED
-    if _YTDLP_UPDATE_TRIED:
+    if _YTDLP_UPDATE_TRIED or _YTDLP_FORCE:
         return False
     _YTDLP_UPDATE_TRIED = True
-    import shutil as _sh
     _ytdlp_exe(refresh=True)
     before = _YTDLP_EXE_VER
-    print(f"  🔄 yt-dlp を最新版に更新します（いま {before or '?'}・1〜2分かかることがあります）...")
-    # brew で入れた人は brew で（速い）。それ以外は Python に頼らない単体版を置く。
-    yp = _sh.which("yt-dlp")
-    try:
-        real = os.path.realpath(yp) if yp else ""
-        if yp and _sh.which("brew") and ("/Cellar/" in real or "/homebrew/" in real):
-            subprocess.run(["brew", "upgrade", "yt-dlp"], capture_output=True, text=True,
-                           timeout=300)
-    except Exception:
-        pass
+    if not target:
+        target = _latest_ytdlp_tag()
+    if target and before and _ytdlp_ver_key(before) >= _ytdlp_ver_key(target):
+        return False                      # すでに最新
+    print(f"  🔄 yt-dlp を最新の nightly に更新します（いま {before or '?'}"
+          f"{' → ' + target if target else ''}・1〜2分かかることがあります）...")
+    _install_static_ytdlp()
     _ytdlp_exe(refresh=True)
-    need = (not _YTDLP_EXE_VER
-            or (target and _ytdlp_ver_key(_YTDLP_EXE_VER) < _ytdlp_ver_key(target))
-            or (not target and _YTDLP_EXE_VER == before))
-    if need:
-        _install_static_ytdlp()
-        _ytdlp_exe(refresh=True)
     after = _YTDLP_EXE_VER
     if after and (not before or _ytdlp_ver_key(after) > _ytdlp_ver_key(before)):
         print(f"     ✓ yt-dlp を更新しました（{before or '?'} → {after}）")
         return True
     print(f"     （yt-dlp は {before or '?'} のまま変わりませんでした）")
     return False
+
+
+def _fallback_to_stable_ytdlp():
+    """nightly で失敗が続く時の保険: 正式版（単体版）に切り替える。切り替えたら True。"""
+    global _YTDLP_FORCE, _YTDLP_STABLE_TRIED
+    if _YTDLP_STABLE_TRIED or _YTDLP_FORCE:
+        return False
+    _YTDLP_STABLE_TRIED = True
+    exe = _ytdlp_exe()
+    if os.path.realpath(exe) != os.path.realpath(str(_STATIC_YTDLP)):
+        return False                      # nightly を使っていない
+    v = _ytdlp_ver_of(_STABLE_YTDLP) if _STABLE_YTDLP.is_file() else ""
+    if not v or (_ytdlp_days(v) or 0) < (_ytdlp_days(_YTDLP_EXE_VER) or 0) - 45:
+        v = _install_static_ytdlp(_STABLE_YTDLP_URL, _STABLE_YTDLP)
+    if not v:
+        return False
+    nv = _YTDLP_EXE_VER
+    _YTDLP_FORCE = str(_STABLE_YTDLP)
+    _ytdlp_exe(refresh=True)
+    print(f"  🛟 nightly 版（{nv or '?'}）で失敗したので、この実行は正式版 {v} で試します")
+    return True
 
 
 def _ytdlp_preflight():
@@ -459,7 +497,8 @@ def _ytdlp_preflight():
     _YTDLP_PREFLIGHT_DONE = True
     exe = _ytdlp_exe()
     cur = _YTDLP_EXE_VER
-    where = "単体版" if os.path.realpath(exe) == os.path.realpath(str(_STATIC_YTDLP)) else exe
+    where = ("nightly単体版" if os.path.realpath(exe) == os.path.realpath(str(_STATIC_YTDLP))
+             else exe)
     print(f"  🧰 yt-dlp {cur or '?'}（{where}）")
     stamp = CONFIG_DIR / "ytdlp_latest_check"
     try:
@@ -474,7 +513,11 @@ def _ytdlp_preflight():
         pass
     old = False
     if latest and cur:
-        old = _ytdlp_ver_key(cur) < _ytdlp_ver_key(latest)
+        dc, dl = _ytdlp_days(cur), _ytdlp_days(latest)
+        if dc is not None and dl is not None:
+            old = dl - dc >= _YTDLP_NIGHTLY_LAG_DAYS
+        else:
+            old = _ytdlp_ver_key(cur) < _ytdlp_ver_key(latest)
     elif cur:
         try:
             y, m = (int(x) for x in cur.split(".")[:2])
@@ -484,7 +527,7 @@ def _ytdlp_preflight():
             old = False
     if old:
         print(f"  🆕 yt-dlp の新しい版があります（{cur} → {latest or '最新'}）"
-              "。YouTubeの仕様変更に追いつくため、先に更新します")
+              "。YouTubeの仕様変更に追いつくため、先に nightly に更新します")
         _update_ytdlp_now(target=latest)
 
 
@@ -528,7 +571,11 @@ def _selfheal_before_retry():
                 print(f"     → {b} で youtube.com を開いてログインしてから、もう一度作成してください")
     if cookie_ok is not False:
         # Cookieが正しい（または点検対象外）のに失敗 → yt-dlp の古さを疑う
+        #   1) 最新 nightly へ（修正が数時間〜数日で届く）
+        #   2) それでもダメ／もう最新 → nightly 自体の不具合を疑い、正式版に切り替える
         if _update_ytdlp_now():
+            changed = True
+        elif _fallback_to_stable_ytdlp():
             changed = True
     return changed
 
