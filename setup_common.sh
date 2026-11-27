@@ -196,6 +196,13 @@ djvm_update_ytdlp(){
         return 1
     fi
     before="$(yt-dlp --version 2>/dev/null)"
+    local before_eff="$before" sv0
+    if [ -x "$DJVM_BIN/yt-dlp" ] && [ "$yp" != "$DJVM_BIN/yt-dlp" ]; then
+        sv0="$("$DJVM_BIN/yt-dlp" --version 2>/dev/null)"
+        if [ -n "$sv0" ] && [ "$(printf '%s\n%s\n' "$before" "$sv0" | sort -t. -k1,1n -k2,2n -k3,3n | tail -n 1)" = "$sv0" ]; then
+            before_eff="$sv0"
+        fi
+    fi
     if [ -x "$DJVM_BIN/yt-dlp" ] && [ "$yp" = "$DJVM_BIN/yt-dlp" ]; then
         djvm_install_static_ytdlp >/dev/null 2>&1
     elif command -v brew >/dev/null 2>&1 && brew list yt-dlp >/dev/null 2>&1; then
@@ -208,19 +215,45 @@ djvm_update_ytdlp(){
             "#!"*python*) py="${first#??}"; py="${py%% *}" ;;
         esac
         if [ -n "$py" ] && [ -x "$py" ]; then
-            "$py" -m pip install -q -U --retries 1 --timeout 20 yt-dlp >/dev/null 2>&1 \
-              || "$py" -m pip install -q -U --user --retries 1 --timeout 20 yt-dlp >/dev/null 2>&1
+            "$py" -m pip install -q -U --retries 1 --timeout 20 "yt-dlp[default]" >/dev/null 2>&1 \
+              || "$py" -m pip install -q -U --user --retries 1 --timeout 20 "yt-dlp[default]" >/dev/null 2>&1
+        fi
+        # ★pip版は更新が効かないMacがある（2026-11 ancさん: 2026.07.04 のまま全曲403）。
+        #   しかも 2026.11.23 以降は Python 3.11 以上が必要。Python に頼らない
+        #   公式の単体版を保険ルートに置く（ツール本体は新しい方を自動で使う）。
+        hash -r 2>/dev/null
+        local cur; cur="$(yt-dlp --version 2>/dev/null)"
+        age=0
+        case "$cur" in
+            [0-9][0-9][0-9][0-9].[0-9][0-9].*)
+                vy="${cur%%.*}"; vm="${cur#*.}"; vm="${vm%%.*}"
+                age=$(( (10#$(date +%Y) * 12 + 10#$(date +%m)) - (10#$vy * 12 + 10#$vm) ))
+                ;;
+            *) age=99 ;;
+        esac
+        if [ "$age" -ge 2 ]; then
+            if [ ! -x "$DJVM_BIN/yt-dlp" ] || [ "$("$DJVM_BIN/yt-dlp" --version 2>/dev/null)" = "$cur" ] \
+               || [ $(( $(date +%s) - $(stat -f %m "$DJVM_BIN/yt-dlp" 2>/dev/null || echo 0) )) -gt 1209600 ]; then
+                djvm_install_static_ytdlp >/dev/null 2>&1
+            fi
         fi
     fi
     hash -r 2>/dev/null
     after="$(yt-dlp --version 2>/dev/null)"
+    # 単体版の方が新しければ、そちらの版で判定する
+    if [ -x "$DJVM_BIN/yt-dlp" ]; then
+        local sv; sv="$("$DJVM_BIN/yt-dlp" --version 2>/dev/null)"
+        if [ -n "$sv" ] && { [ -z "$after" ] || [ "$(printf '%s\n%s\n' "$after" "$sv" | sort -t. -k1,1n -k2,2n -k3,3n | tail -n 1)" = "$sv" ]; }; then
+            after="$sv"
+        fi
+    fi
     if [ -z "$after" ]; then
         echo "   ⚠️ yt-dlp の更新後に起動を確認できませんでした"
         touch "$tried" 2>/dev/null
         return 1
     fi
-    if [ "$after" != "$before" ]; then
-        echo "   ✓ yt-dlp を更新しました（$before → $after）"
+    if [ "$after" != "$before_eff" ]; then
+        echo "   ✓ yt-dlp を更新しました（$before_eff → $after）"
         rm -f "$tried" 2>/dev/null
         return 0
     fi

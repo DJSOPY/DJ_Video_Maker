@@ -185,6 +185,12 @@ def cookie_args_from_config(config):
         if b in _CHROMIUM_DIRS_MAC:
             if b not in _PINNED_PROFILE:
                 try:
+                    # 前回の実行が強制終了した時の古い写しが残っていたら消す
+                    import shutil as _sh0
+                    _sh0.rmtree(_COOKIE_PIN_ROOT / b, ignore_errors=True)
+                except Exception:
+                    pass
+                try:
                     _PINNED_PROFILE[b] = pick_logged_in_profile(b)
                 except Exception:
                     _PINNED_PROFILE[b] = None
@@ -226,6 +232,10 @@ def ytdlp_run(args, **kw):
       Cookieはボット判定回避のための「あれば良い」もので、必須ではないため、
       失敗したら黙ってCookie無しに落として続行する。
     """
+    try:
+        _ytdlp_preflight()
+    except Exception:
+        pass
     r = _ytdlp_once(args, **kw)
     if r.returncode == 0:
         return r
@@ -240,10 +250,287 @@ def ytdlp_run(args, **kw):
     #   その場合は「終了コードが0以外」を再試行の合図にする。
     _retry = ("403" in _err or "Forbidden" in _err) if _err else (r.returncode != 0)
     if _retry:
-        print("  ⏳ ダウンロードに失敗しました → 15秒待って自動でやり直します...")
-        _sleep_time.sleep(15)
+        # ★ただ待ってやり直す前に、失敗の原因になり得るものを自分で直す。
+        #   詳細ログ（2026-07〜11・全ダウンロード）では結果がCookieだけで決まっていた:
+        #     ログイン済みのCookieを読めた時 → 164回中 失敗0回
+        #     読めなかった時（30個前後）     → 11月は40回中 成功0回
+        #   なので (1) まずCookieを点検して、ログイン情報の入ったファイルを探し直す。
+        #   (2) Cookieが正しいのに失敗した時は、yt-dlp が古い可能性が高いので
+        #       その場で1回だけ更新を試す（YouTubeの仕様変更は更新で直ることが多い）。
+        #   どちらかで状況が変わったら待たずにやり直し、何も変わらなければ従来どおり待つ。
+        _changed = False
+        try:
+            _changed = _selfheal_before_retry()
+        except Exception:
+            _changed = False
+        if _changed:
+            print("  🔁 もう一度ダウンロードします...")
+        else:
+            print("  ⏳ ダウンロードに失敗しました → 15秒待って自動でやり直します...")
+            _sleep_time.sleep(15)
         r = _ytdlp_once(args, **kw)
     return r
+
+
+def _cookie_db_stats(path):
+    """Cookies ファイルの (全Cookie数, YouTubeのログイン用Cookie数)。読めなければ None。"""
+    import sqlite3, shutil as _sh, tempfile as _tf
+    try:
+        with _tf.TemporaryDirectory(prefix="djvm_ck_") as td:
+            cp = Path(td) / "Cookies"
+            _sh.copy2(path, cp)
+            con = sqlite3.connect(f"file:{cp}?mode=ro", uri=True)
+            try:
+                cur = con.cursor()
+                total = cur.execute("SELECT count(*) FROM cookies").fetchone()[0]
+                q = ",".join("?" * len(_YT_LOGIN_NAMES))
+                login = cur.execute(
+                    f"SELECT count(*) FROM cookies WHERE host_key LIKE '%youtube.com' AND name IN ({q})",
+                    _YT_LOGIN_NAMES).fetchone()[0]
+            finally:
+                con.close()
+        return int(total), int(login)
+    except Exception:
+        return None
+
+
+_YTDLP_UPDATE_TRIED = False
+
+# ★2026-11-28 ancさんのMacで7曲すべてダウンロード失敗。
+#   原因: YouTube が 2026-11-23 にプレーヤーを変え、yt-dlp 2026.07.04 では
+#   「a.addOnDisposeCallback is not a function」→ 403 になる（yt-dlp 2026.11.23 で対応済み）。
+#   ところが pip で入った yt-dlp は更新が効かないことがあり（しかも 2026.11.23 以降は
+#   Python 3.11 以上が必要）、4か月以上古いまま残っていた。
+#   そこで Python に頼らない単体版（yt-dlp_macos・公式配布）を ~/.dj_video_maker/bin に置き、
+#   入っている yt-dlp のうち「いちばん新しい方」を使うようにする。
+_STATIC_YTDLP = CONFIG_DIR / "bin" / "yt-dlp"
+_STATIC_YTDLP_URL = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_macos"
+_YTDLP_EXE = None
+_YTDLP_EXE_VER = ""
+_YTDLP_PREFLIGHT_DONE = False
+
+
+def _ytdlp_ver_of(exe):
+    try:
+        out = subprocess.run([str(exe), "--version"], capture_output=True, text=True,
+                             timeout=90).stdout.strip()
+    except Exception:
+        return ""
+    return out if re.match(r"^\d{4}\.\d{1,2}\.\d{1,2}", out or "") else ""
+
+
+def _ytdlp_ver_key(v):
+    try:
+        return tuple(int(x) for x in str(v).strip().split(".")[:4])
+    except Exception:
+        return (0,)
+
+
+def _ytdlp_exe(refresh=False):
+    """使う yt-dlp の実体パス。PATH上のものと単体版のうち、版が新しい方。"""
+    global _YTDLP_EXE, _YTDLP_EXE_VER
+    if _YTDLP_EXE and not refresh:
+        return _YTDLP_EXE
+    import shutil as _sh
+    cands = []
+    p = _sh.which("yt-dlp")
+    if p:
+        cands.append(p)
+    try:
+        if _STATIC_YTDLP.is_file() and os.access(str(_STATIC_YTDLP), os.X_OK):
+            if not p or os.path.realpath(p) != os.path.realpath(str(_STATIC_YTDLP)):
+                cands.append(str(_STATIC_YTDLP))
+    except Exception:
+        pass
+    best, bestv = None, ""
+    for c in cands:
+        v = _ytdlp_ver_of(c)
+        if v and (best is None or _ytdlp_ver_key(v) > _ytdlp_ver_key(bestv)):
+            best, bestv = c, v
+    _YTDLP_EXE = best or p or "yt-dlp"
+    _YTDLP_EXE_VER = bestv
+    os.environ["DJVM_YTDLP"] = _YTDLP_EXE
+    return _YTDLP_EXE
+
+
+def _latest_ytdlp_tag():
+    """GitHub の最新リリース番号（例 2026.11.23）。分からなければ ""。"""
+    try:
+        r = subprocess.run(["curl", "-sI", "-m", "10",
+                            "https://github.com/yt-dlp/yt-dlp/releases/latest"],
+                           capture_output=True, text=True, timeout=20)
+        m = re.search(r"(?im)^location:.*/tag/([0-9][0-9.]*)", r.stdout or "")
+        if m:
+            return m.group(1).strip()
+    except Exception:
+        pass
+    # 予備: PyPI の公開版（GitHubと同時に出る）
+    try:
+        r = subprocess.run(["curl", "-s", "-m", "10", "https://pypi.org/pypi/yt-dlp/json"],
+                           capture_output=True, text=True, timeout=20)
+        v = str((json.loads(r.stdout or "{}").get("info") or {}).get("version") or "")
+        return v if re.match(r"^\d{4}\.\d{1,2}\.\d{1,2}$", v) else ""
+    except Exception:
+        return ""
+
+
+def _install_static_ytdlp():
+    """公式の単体版 yt-dlp を ~/.dj_video_maker/bin/yt-dlp に置く。成功したら版を返す。"""
+    if sys.platform != "darwin":
+        return ""
+    tmp = _STATIC_YTDLP.with_name("yt-dlp.tmp")
+    try:
+        _STATIC_YTDLP.parent.mkdir(parents=True, exist_ok=True)
+        if tmp.exists():
+            tmp.unlink()
+        r = subprocess.run(["curl", "-fsSL", "--retry", "2", "-m", "300",
+                            "-o", str(tmp), _STATIC_YTDLP_URL],
+                           capture_output=True, text=True, timeout=330)
+        if r.returncode != 0 or not tmp.is_file() or tmp.stat().st_size < 5_000_000:
+            raise RuntimeError((r.stderr or "").strip()[-200:] or "download failed")
+        os.chmod(str(tmp), 0o755)
+        try:
+            subprocess.run(["xattr", "-c", str(tmp)], capture_output=True, timeout=30)
+        except Exception:
+            pass
+        v = _ytdlp_ver_of(tmp)
+        if not v:
+            try:
+                subprocess.run(["codesign", "-s", "-", "--force", str(tmp)],
+                               capture_output=True, timeout=60)
+            except Exception:
+                pass
+            v = _ytdlp_ver_of(tmp)
+        if not v:
+            raise RuntimeError("起動できませんでした")
+        os.replace(str(tmp), str(_STATIC_YTDLP))
+        return v
+    except Exception as e:
+        print(f"     （yt-dlp 単体版の取得に失敗: {e}）")
+        try:
+            if tmp.exists():
+                tmp.unlink()
+        except Exception:
+            pass
+        return ""
+
+
+def _update_ytdlp_now(target=""):
+    """yt-dlp をその場で更新する（1回の実行につき1回だけ）。新しくなったら True。"""
+    global _YTDLP_UPDATE_TRIED
+    if _YTDLP_UPDATE_TRIED:
+        return False
+    _YTDLP_UPDATE_TRIED = True
+    import shutil as _sh
+    _ytdlp_exe(refresh=True)
+    before = _YTDLP_EXE_VER
+    print(f"  🔄 yt-dlp を最新版に更新します（いま {before or '?'}・1〜2分かかることがあります）...")
+    # brew で入れた人は brew で（速い）。それ以外は Python に頼らない単体版を置く。
+    yp = _sh.which("yt-dlp")
+    try:
+        real = os.path.realpath(yp) if yp else ""
+        if yp and _sh.which("brew") and ("/Cellar/" in real or "/homebrew/" in real):
+            subprocess.run(["brew", "upgrade", "yt-dlp"], capture_output=True, text=True,
+                           timeout=300)
+    except Exception:
+        pass
+    _ytdlp_exe(refresh=True)
+    need = (not _YTDLP_EXE_VER
+            or (target and _ytdlp_ver_key(_YTDLP_EXE_VER) < _ytdlp_ver_key(target))
+            or (not target and _YTDLP_EXE_VER == before))
+    if need:
+        _install_static_ytdlp()
+        _ytdlp_exe(refresh=True)
+    after = _YTDLP_EXE_VER
+    if after and (not before or _ytdlp_ver_key(after) > _ytdlp_ver_key(before)):
+        print(f"     ✓ yt-dlp を更新しました（{before or '?'} → {after}）")
+        return True
+    print(f"     （yt-dlp は {before or '?'} のまま変わりませんでした）")
+    return False
+
+
+def _ytdlp_preflight():
+    """その実行で最初のダウンロードの前に1回だけ: 版を表示し、古ければ先に更新する。
+    （以前は「失敗してから」更新していたので、1曲目が必ず無駄に失敗していた）"""
+    global _YTDLP_PREFLIGHT_DONE
+    import time
+    if _YTDLP_PREFLIGHT_DONE:
+        return
+    _YTDLP_PREFLIGHT_DONE = True
+    exe = _ytdlp_exe()
+    cur = _YTDLP_EXE_VER
+    where = "単体版" if os.path.realpath(exe) == os.path.realpath(str(_STATIC_YTDLP)) else exe
+    print(f"  🧰 yt-dlp {cur or '?'}（{where}）")
+    stamp = CONFIG_DIR / "ytdlp_latest_check"
+    try:
+        if stamp.exists() and time.time() - stamp.stat().st_mtime < 6 * 3600:
+            return          # 6時間以内に確認済み（最新だった or 更新を試した）
+    except Exception:
+        pass
+    latest = _latest_ytdlp_tag()
+    try:
+        stamp.touch()
+    except Exception:
+        pass
+    old = False
+    if latest and cur:
+        old = _ytdlp_ver_key(cur) < _ytdlp_ver_key(latest)
+    elif cur:
+        try:
+            y, m = (int(x) for x in cur.split(".")[:2])
+            lt = time.localtime()
+            old = (lt.tm_year * 12 + lt.tm_mon) - (y * 12 + m) >= 2
+        except Exception:
+            old = False
+    if old:
+        print(f"  🆕 yt-dlp の新しい版があります（{cur} → {latest or '最新'}）"
+              "。YouTubeの仕様変更に追いつくため、先に更新します")
+        _update_ytdlp_now(target=latest)
+
+
+def _selfheal_before_retry():
+    """ダウンロード失敗の直後に呼ぶ。何か状況を変えられたら True。"""
+    changed = False
+    b = None
+    for i in range(len(YTDLP_COOKIE_ARGS) - 1):
+        if YTDLP_COOKIE_ARGS[i] == "--cookies-from-browser":
+            b = YTDLP_COOKIE_ARGS[i + 1].split(":", 1)[0]
+    cookie_ok = None            # True=ログイン情報あり / False=無し / None=点検対象外
+    if b in _CHROMIUM_DIRS_MAC and sys.platform == "darwin":
+        pin = _COOKIE_PIN_ROOT / b / "Cookies"
+        st = None
+        if _PINNED_PROFILE.get(b):
+            _refresh_cookie_pin(b)             # いまのブラウザの状態で点検する
+            st = _cookie_db_stats(pin) if pin.is_file() else None
+        # （固定できていない時は、前回の実行の写しが残っていても信用しない）
+        if st and st[1] > 0:
+            cookie_ok = True
+            print(f"  🔎 Cookieを点検: ログイン情報あり（{st[0]}個）→ Cookieは原因ではなさそうです")
+        else:
+            # 写しにログイン情報が無い／写しが無い → 探し直す
+            try:
+                new_src = pick_logged_in_profile(b)
+            except Exception:
+                new_src = None
+            _PINNED_PROFILE[b] = new_src
+            new_pin = _refresh_cookie_pin(b) if new_src else None
+            st2 = _cookie_db_stats(Path(new_pin) / "Cookies") if new_pin else None
+            if st2 and st2[1] > 0:
+                cookie_ok = True
+                for i in range(len(YTDLP_COOKIE_ARGS) - 1):
+                    if YTDLP_COOKIE_ARGS[i] == "--cookies-from-browser":
+                        YTDLP_COOKIE_ARGS[i + 1] = f"{b}:{new_pin}"
+                changed = True
+                print(f"  🔎 Cookieを点検: ログイン情報の入ったファイルを見つけ直しました（{st2[0]}個）")
+            else:
+                cookie_ok = False
+                print(f"  🔎 Cookieを点検: {b} に YouTube のログイン情報が見つかりません")
+                print(f"     → {b} で youtube.com を開いてログインしてから、もう一度作成してください")
+    if cookie_ok is not False:
+        # Cookieが正しい（または点検対象外）のに失敗 → yt-dlp の古さを疑う
+        if _update_ytdlp_now():
+            changed = True
+    return changed
 
 
 import time as _sleep_time
@@ -256,11 +543,11 @@ def _ytdlp_once(args, **kw):
         _refresh_cookie_args()
     except Exception:
         pass
-    r = subprocess.run(["yt-dlp", *YTDLP_COOKIE_ARGS, *args], **kw)
+    r = subprocess.run([_ytdlp_exe(), *YTDLP_COOKIE_ARGS, *args], **kw)
     if r.returncode == 0 or not YTDLP_COOKIE_ARGS:
         return r
     # Cookie付きで失敗 → Cookie無しで1回だけやり直す
-    r2 = subprocess.run(["yt-dlp", *args], **kw)
+    r2 = subprocess.run([_ytdlp_exe(), *args], **kw)
     if r2.returncode == 0 and not _COOKIE_DISABLED:
         _COOKIE_DISABLED = True
         YTDLP_COOKIE_ARGS = []      # 以降はCookie無しで通す（毎回2回叩かない）
@@ -1998,18 +2285,39 @@ def _download_fail_hints():
     print("      → もう一度ツールを起動すると、ブラウザを選び直せます（Chrome推奨）")
     print("   ② その動画が 年齢制限 / 地域制限 / 限定公開 の可能性 → 別のURLで試してください")
     print("   ③ ネット接続を確認してください")
-    print(f"   ④ yt-dlp が古い可能性があります → ターミナルで  {_ytdlp_update_cmd()}")
+    print(f"   ④ yt-dlp が古い可能性（いま {_YTDLP_EXE_VER or '?'}）→ ツールが自動で更新します。")
+    print("      直らない時はターミナルで:  mkdir -p ~/.dj_video_maker/bin && curl -L -o "
+          "~/.dj_video_maker/bin/yt-dlp " + _STATIC_YTDLP_URL + " && chmod +x ~/.dj_video_maker/bin/yt-dlp")
 
 
 def download_video(url, out_dir):
     print(f"\n🎬 映像をダウンロード中...")
     out = out_dir / "video.mp4"
-    ytdlp_run([
+    _r = ytdlp_run([
         "-f","bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/best[height<=720][ext=mp4]/best[height<=720]",
         "--no-playlist","--merge-output-format","mp4","-o",str(out), url
     ])
     if not out.exists():
-        candidates = list(out_dir.glob("video.*"))
+        # ★ダウンロードの途中で止まった残骸（video.f398.mp4.part 等）を拾わない。
+        #   以前は video.* に当てはまるものを何でも「ダウンロードできた映像」として
+        #   返していた。実例: 2026-11-16 anc「Love Tonight」。403で失敗したあと
+        #   残っていた video.f398.mp4.part（映像だけ・途中まで）を拾い、
+        #   「映像に音声なしで同期不能 → MVをループさせて埋めます」と進んで、
+        #   同期していない途切れた映像を ✅完成 として出していた
+        #   （同じ回の You're Under Arrest も同様）。
+        #   yt-dlp が失敗を返した時、または完成ファイルの形をしていない時は失敗にする。
+        _junk = (".part", ".ytdl", ".temp", ".tmp")
+        candidates = [c for c in out_dir.glob("video.*")
+                      if not c.name.endswith(_junk) and ".part" not in c.name
+                      and not re.search(r"\.f\d+\.", c.name)]
+        if getattr(_r, "returncode", 0) != 0:
+            candidates = []
+        for _left in out_dir.glob("video.*"):          # 残骸は消す（次の候補やリトライで拾わない）
+            if _left not in candidates:
+                try:
+                    _left.unlink()
+                except OSError:
+                    pass
         if not candidates:
             print("❌ 映像をダウンロードできませんでした。")
             _download_fail_hints()
@@ -3371,9 +3679,8 @@ def bridge_constant_offset(seg_plan, music_dur, vid_dur, tol=0.25,
             break
     agree = [(s, e, mv) for s, e, mv in mapped if abs((mv - s) - dom) <= tol]
     agree_sec = sum(e - s for s, e, _ in agree)
-    if (len(agree) < min_agree_segs or agree_sec < min_agree_sec
-            or total_w <= 0.0 or (agree_sec / total_w) < min_agree_frac):
-        return segs, None
+    global_ok = not (len(agree) < min_agree_segs or agree_sec < min_agree_sec
+                     or total_w <= 0.0 or (agree_sec / total_w) < min_agree_frac)
 
     # ★埋めるのは「隣の採用区間が支配的なズレと同じ」穴だけ。
     #   採用区間が1本だけの曲（全編1区間＋曲の最後の1〜2秒だけ穴）でも動かすために
@@ -3392,16 +3699,30 @@ def bridge_constant_offset(seg_plan, music_dur, vid_dur, tol=0.25,
         _prev = segs[_i - 1] if _i > 0 else None
         _next = segs[_i + 1] if _i + 1 < len(segs) else None
         _nb = [x for x in (_prev, _next) if x is not None and x[2] is not None]
-        if not _nb or not all(_agrees(x) for x in _nb):
+        fill = None
+        if global_ok and _nb and all(_agrees(x) for x in _nb):
+            fill = dom
+        elif (len(_nb) == 2
+              and abs((_prev[2] - _prev[0]) - (_next[2] - _next[0])) <= tol
+              and (_prev[1] - _prev[0]) >= 8.0 and (_next[1] - _next[0]) >= 8.0):
+            # ★穴の両隣が互いに同じズレなら、曲全体の多数派でなくても埋める。
+            #   両隣が同じズレ ＝ 穴の間に曲もMVも同じ秒数だけ進んでいるので、
+            #   その間のMVがこの区間の映像。全体で6割という条件は、
+            #   構成が途中で一度変わる曲だと届かないことがある。
+            #   実例: 2026-11-16 TRIPPIN（anc）。曲136〜180秒の穴の両隣がどちらも
+            #   ズレ−21.8秒（穴44秒＝MV側の空き44秒）なのに、前半が別のズレだったため
+            #   一致が全体の58.5%で条件に届かず、44秒ぶんMVの冒頭が流れていた。
+            fill = _prev[2] - _prev[0]
+        if fill is None:
             out.append((s, e, None)); continue
-        # この穴を dom のズレで埋められるか（MVに素材がある範囲だけ）
-        a = max(s, -dom)                      # mv >= 0 になる music 開始
-        b = min(e, max(0.0, vid_dur - dom))   # mv+長さ <= vid_dur になる music 終了
+        # この穴を fill のズレで埋められるか（MVに素材がある範囲だけ）
+        a = max(s, -fill)                      # mv >= 0 になる music 開始
+        b = min(e, max(0.0, vid_dur - fill))   # mv+長さ <= vid_dur になる music 終了
         if b - a < 0.5:
             out.append((s, e, None)); continue
         if a - s > 0.05:
             out.append((s, a, None))
-        out.append((a, b, a + dom))
+        out.append((a, b, a + fill))
         filled += b - a
         if e - b > 0.05:
             out.append((b, e, None))
@@ -3420,8 +3741,7 @@ def bridge_constant_offset(seg_plan, music_dur, vid_dur, tol=0.25,
                 merged[-1] = (ps, e, None); continue
         merged.append((s, e, mv))
     if verbose:
-        print(f"  🧩 採用区間のズレが全部 {dom:+.1f}秒 で一致"
-              f"（{len(agree)}区間 / {agree_sec:.0f}秒）→ 同じズレで穴を埋めました"
+        print(f"  🧩 穴の隣の区間と同じズレでMVの続きを流します"
               f"（フィラー {filled:.1f}秒ぶんをMV映像に復帰 / {len(segs)}区間→{len(merged)}区間）")
     return merged, dom
 

@@ -315,7 +315,7 @@ def download_youtube(url, out_dir):
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     out = out_dir / "mv.mp4"
-    base = ["yt-dlp", "-f", "bv*+ba/b", "--merge-output-format", "mp4",
+    base = [os.environ.get("DJVM_YTDLP") or "yt-dlp", "-f", "bv*+ba/b", "--merge-output-format", "mp4",
             "-o", str(out), url]
     # まず Chrome クッキーで、ダメならクッキー無しで
     for extra in (["--cookies-from-browser", "chrome"], []):
