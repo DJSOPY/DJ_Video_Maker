@@ -3793,6 +3793,84 @@ def bridge_constant_offset(seg_plan, music_dur, vid_dur, tol=0.25,
     return merged, dom
 
 
+def merge_drifting_runs(seg_plan, slopes=None, tol=1.0, max_lead=20.0):
+    """音内容アラインの細切れ区間を、ズレがほぼ一定なら1本につなぐ。
+
+    なぜ必要か（実例: 2026-11-29「小さな恋のうた」MVだけ別録音・5%遅い）:
+      テンポ補正後のズレは曲全体で +1.8〜+3.2秒とほぼ一定なのに、0.1〜0.4秒の
+      揺れごとに区間が切れて22区間になり、映像がガタガタ切り替わった。
+      別録音は歌い手の揺れがあるので、細かく追うより1本で流して、
+      全体のズレは区間末尾への微伸縮（既存の🩹処理）で吸収した方が自然。
+    つながないもの:
+      ・区間の中でMVの速さが等倍と違うと実測された区間（例: 磁石。MVに場面が
+        足されていて、区間の変わり目でだけ数秒飛ぶ＝その飛びは正しい）
+      ・ズレが tol 秒より大きく変わる所（本物の構成違い）
+    冒頭の扱い:
+      曲の頭の短い区間（max_lead秒以内）が本筋と違う所を指していて、しかも
+      本筋とMVの同じ場面を2回映すことになる時は、本筋のズレに揃える。
+    戻り: (新プラン, つないだ数, 冒頭を揃えたか)
+    """
+    slopes = slopes if slopes is not None else {}
+
+    def _off(seg):
+        return None if seg[2] is None else float(seg[2]) - float(seg[0])
+
+    def _plain(seg):
+        m = slopes.get(round(float(seg[0]), 2))
+        return m is None or abs(float(m) - 1.0) <= 0.02
+
+    plan = [tuple(x) for x in seg_plan]
+    groups = []          # 各要素 = つなぐ区間のリスト
+    merged = 0
+    for seg in plan:
+        g = groups[-1] if groups else None
+        if (g and seg[2] is not None and g[-1][2] is not None
+                and abs(float(seg[0]) - float(g[-1][1])) < 1e-3
+                and _plain(seg) and _plain(g[-1])
+                and abs(_off(seg) - _off(g[-1])) <= tol):
+            g.append(seg)
+            merged += 1
+        else:
+            groups.append([seg])
+
+    def _wmed_off(g):
+        # 長さで重みを付けた中央値のズレ（長い区間ほど正しい位置を代表する）
+        pts = sorted((_off(x), float(x[1]) - float(x[0])) for x in g)
+        tot = sum(w for _, w in pts); acc = 0.0
+        for o, w in pts:
+            acc += w
+            if acc >= tot / 2.0:
+                return o
+        return pts[-1][0]
+
+    out = []
+    for g in groups:
+        if len(g) == 1 or g[0][2] is None:
+            out.append(g[0])
+        else:
+            o = _wmed_off(g)
+            out.append((g[0][0], g[-1][1], max(0.0, float(g[0][0]) + o)))
+    lead_fixed = False
+    if len(out) >= 2:
+        # 本筋 = いちばん長い採用区間
+        idx = max((i for i, x in enumerate(out) if x[2] is not None),
+                  key=lambda i: out[i][1] - out[i][0], default=None)
+        if idx is not None and idx > 0:
+            main = out[idx]
+            moff = _off(main)
+            lead = out[:idx]
+            lead_len = float(main[0]) - float(out[0][0])
+            lead_mv = [x for x in lead if x[2] is not None]
+            overlap = any(float(x[2]) + (float(x[1]) - float(x[0])) > float(main[2]) + 0.5
+                          and float(x[2]) < float(main[2]) + (float(main[1]) - float(main[0]))
+                          for x in lead_mv)
+            if (lead_mv and lead_len <= max_lead and overlap
+                    and float(out[0][0]) + moff >= 0.0 and _plain(main)):
+                out = [(out[0][0], main[1], float(out[0][0]) + moff)] + out[idx + 1:]
+                lead_fixed = True
+    return out, merged, lead_fixed
+
+
 def smooth_sandwiched_jumps(seg_plan, video_audio, music_audio, vid_dur,
                             sr=11025, tol=1.0, max_run_sec=45.0, verbose=True):
     """前後を「同じズレ」の区間に挟まれた飛びを、聴き比べたうえで本筋に戻す。
@@ -4558,6 +4636,23 @@ def process_with_youtube(urls, music_path, loop_path, output_path, tmp_dir):
     #   （詳細は smooth_sandwiched_jumps。合わない飛び＝本物の並べ替えは残る）
     seg_plan, _n_smoothed = smooth_sandwiched_jumps(
         seg_plan, video_audio, music_audio, vid_dur)
+    # ★音内容アラインの細切れを、ズレがほぼ一定なら1本につなぐ（詳細は関数の説明）
+    if _content_align_used:
+        try:
+            _n_before = len(seg_plan)
+            seg_plan, _n_merged, _lead_fixed = merge_drifting_runs(
+                seg_plan, _CONTENT_ALIGN_SLOPES)
+            for _s, _e, _m in seg_plan:      # つないだ区間は「末尾に着地する微伸縮」に任せる
+                if _m is not None and (_e - _s) > 0:
+                    _k = round(float(_s), 2)
+                    _v = _CONTENT_ALIGN_SLOPES.get(_k)
+                    if _v is not None and abs(float(_v) - 1.0) <= 0.02:
+                        _CONTENT_ALIGN_SLOPES.pop(_k, None)
+            if _n_merged or _lead_fixed:
+                print(f"  🔗 ズレがほぼ一定の細切れ区間をつなぎました（{_n_before}区間→{len(seg_plan)}区間"
+                      f"{'・冒頭を本筋に揃えてMVの同じ場面の二重表示を解消' if _lead_fixed else ''}）")
+        except Exception as _e:
+            print(f"  (区間をつなぐ処理に失敗: {_e})")
 
     # 波形が指すプランをそのまま採用（並べ替え・hook-firstは自然に出る）
     print(f"\n🎬 映像構成プラン（波形追従・{len(seg_plan)}区間）:")
