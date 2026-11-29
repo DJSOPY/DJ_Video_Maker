@@ -4426,7 +4426,23 @@ def process_with_youtube(urls, music_path, loop_path, output_path, tmp_dir):
         #   それを「生波形で同一音源と確定できなかった後」のここ1か所に集約した。
         #   生波形で確定した曲（same_source）はこのブロックに来ないので、
         #   波形で解ける曲にDemucs+HuBERTを掛けることがなくなる。
-        if is_rmx_measured and not remix_lipsync_attempted:
+        # ★2026-11-29 名前に Remix 等の表記が無い曲（原曲扱い）は、テンポ差を
+        #   実測していても、先にクロマ/音内容アラインを試す（Proは後回し）。
+        #   実例: 磁石 / 小さな恋のうた は「MVだけ別録音・5%遅い」だった。
+        #   ×1.05 を検出 → Remix扱い → クロマより先にPro、という順番のせいで、
+        #   別録音の原曲で一番うまくいく「メロディで1本につなぐ」方法を一度も
+        #   試さず、一致度の低い口パク合わせ（発音類似0.29）で完成していた。
+        #   Beat It（MVだけ別録音・等倍）は クロマ→音内容アライン で
+        #   曲2〜213秒をMVに1本で配置でき、うまくいっていた。
+        #   テンポ補正は既に済んでいるので、この曲たちも同じ道に乗せる。
+        #   構成を組み替える本物のRemix（一直線度が低い）や、名前にRemix等が
+        #   ある曲は、従来どおりProを先にする。
+        _original_take_first = bool((not _name_says_remix) and lock >= 0.50)
+        if _original_take_first and is_rmx_measured and not remix_lipsync_attempted:
+            print(f"  🎼 原曲の別録音の可能性（名前にRemix表記なし・一直線度{lock*100:.0f}%）"
+                  f" → 口パク合わせより先に、メロディ/音内容で1本につなぐ方法を試します")
+        if (is_rmx_measured and not remix_lipsync_attempted
+                and not _original_take_first):
             print(f"  🎤 別アレンジの可能性 → クロマより先にボーカル・リップシンクを試します")
             remix_lipsync_attempted = True
             if _try_vocal_lipsync(music_path, video_path, output_path,
