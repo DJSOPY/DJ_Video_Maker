@@ -4132,6 +4132,9 @@ def process_with_youtube(urls, music_path, loop_path, output_path, tmp_dir):
     print(f"\n🔍 区間アライメント解析中（まず波形でMV対応箇所を検索）...")
     video_audio = wav_to_array_path(video_path, duration=min(vid_dur, 360))
     music_audio = wav_to_array_path(music_path, duration=music_dur)
+    # テンポ補正の「方式違い」を後で試すため、補正前のMVを覚えておく
+    _orig_video_path, _orig_vid_dur = video_path, vid_dur
+    _adj_rate, _adj_vs = None, None
 
     # Remixはテンポが数%違うことがある（例: 75↔70）。BPM検出は当てにならないので、
     # 波形を色々な倍率で試して「一番一直線に揃う倍率」を探し、合えばMVを補正して等速で乗せる。
@@ -4240,6 +4243,7 @@ def process_with_youtube(urls, music_path, loop_path, output_path, tmp_dir):
                                              varispeed=_vs)
                 if adj is not None:
                     video_path = adj
+                    _adj_rate, _adj_vs = best_rate, bool(_vs)
                     vid_dur = get_duration(video_path) or (vid_dur / best_rate)
                     video_audio = wav_to_array_path(video_path, duration=min(vid_dur, 360))
             # ★ここで return しない。下の🌊生波形追従カスケードへ合流する。
@@ -4259,6 +4263,7 @@ def process_with_youtube(urls, music_path, loop_path, output_path, tmp_dir):
                                          varispeed=_vs)
             if adj is not None:
                 video_path = adj
+                _adj_rate, _adj_vs = best_rate, bool(_vs)
                 vid_dur = get_duration(video_path) or (vid_dur / best_rate)
                 video_audio = wav_to_array_path(video_path, duration=min(vid_dur, 360))
         elif (not remix_aligned and abs(best_rate - 1.0) > 0.005
@@ -4278,6 +4283,7 @@ def process_with_youtube(urls, music_path, loop_path, output_path, tmp_dir):
                                          varispeed=_vs)
             if adj is not None:
                 video_path = adj
+                _adj_rate, _adj_vs = best_rate, bool(_vs)
                 vid_dur = get_duration(video_path) or (vid_dur / best_rate)
                 video_audio = wav_to_array_path(video_path, duration=min(vid_dur, 360))
         elif not remix_aligned and abs(best_rate - 1.0) > 0.003:
@@ -4319,6 +4325,63 @@ def process_with_youtube(urls, music_path, loop_path, output_path, tmp_dir):
         interpolate_single_gap=True)
     p80 = score["p80"]; strong_frac = score["strong_frac"]; match_ratio = score["match_ratio"]
     print(f"  📊 波形一致: 強一致率{strong_frac*100:.0f}% / p80={p80:.2f} / 一致区間{match_ratio*100:.0f}%")
+    # ★テンポ補正の「方式違い」をもう一度だけ試す（2026-11-29）。
+    #   テンポ補正には ①音程を保って速さだけ変える(atempo) ②レコードのように
+    #   音程ごと変える(varispeed) の2方式があり、どちらで作られたMVかは
+    #   キー推定（整数半音）で決めている。×1.05 のような小さな差だと音程差は
+    #   0.85半音しかなく、0か1かの推定が外れやすい。方式を外すと音程がずれたまま
+    #   になり、生波形は同じ録音でも一致0%になる。その結果、原曲どうしなのに
+    #   Demucs＋HuBERT＋Whisper の重い経路へ回り、1曲6〜7分かかっていた
+    #   （実例: 磁石 / 小さな恋のうた ×1.050 → 波形p80=0.12〜0.19）。
+    #   もう一方の方式で「音だけ」作って照合し直す（映像は作らない・数秒）。
+    #   同一音源と言える強さで合った時だけ採用し、映像もその方式で作り直す。
+    #   合わなければ何も変えない（従来どおり）。
+    if (_adj_rate is not None
+            and not ((p80 >= 0.78) or (strong_frac >= 0.30))):
+        _alt_vs = not _adj_vs
+        try:
+            _af = ((f"aresample=44100,asetrate=44100*{_adj_rate:.6f},aresample=44100")
+                   if _alt_vs else f"atempo={_adj_rate:.6f}")
+            _alt_wav = Path(tmp_dir) / ("mv_alt_tempo_vs.wav" if _alt_vs
+                                        else "mv_alt_tempo.wav")
+            _r = subprocess.run(
+                ["ffmpeg", "-y", "-i", str(_orig_video_path), "-vn",
+                 "-t", str(min(_orig_vid_dur, 360 * _adj_rate)),
+                 "-af", _af, "-ac", "1", "-ar", "11025", str(_alt_wav)],
+                capture_output=True, text=True, errors="replace")
+            if _r.returncode == 0 and _alt_wav.exists():
+                _alt_audio = wav_to_array_path(_alt_wav)
+                _alt_dur = len(_alt_audio) / 11025.0
+                _alt_plan, _alt_confs, _alt_score = waveform_track_plan(
+                    music_audio, _alt_audio, 11025, music_dur, _alt_dur,
+                    win=4.0, hop=2.0, match_th=_wf_match_th,
+                    interpolate_single_gap=True)
+                _ap80, _asf = _alt_score["p80"], _alt_score["strong_frac"]
+                _mode = "音程ごと（レコード式）" if _alt_vs else "音程はそのまま"
+                print(f"  🔁 補正方式を変えて再照合（{_mode}・×{_adj_rate:.3f}）: "
+                      f"強一致率{_asf*100:.0f}% / p80={_ap80:.2f}")
+                if (_ap80 >= 0.78) or (_asf >= 0.30):
+                    _adj2 = make_tempo_adjusted_mv(_orig_video_path, _adj_rate,
+                                                   tmp_dir, varispeed=_alt_vs)
+                    if _adj2 is not None:
+                        print(f"  ✅ この方式で同一音源と確定 → 重いリップシンクを使わず波形で仕上げます")
+                        video_path = _adj2
+                        vid_dur = get_duration(video_path) or _alt_dur
+                        video_audio = wav_to_array_path(
+                            video_path, duration=min(vid_dur, 360))
+                        _adj_vs = _alt_vs
+                        seg_plan, _confs, score = waveform_track_plan(
+                            music_audio, video_audio, 11025, music_dur, vid_dur,
+                            win=4.0, hop=2.0, match_th=_wf_match_th,
+                            interpolate_single_gap=True)
+                        p80 = score["p80"]; strong_frac = score["strong_frac"]
+                        match_ratio = score["match_ratio"]
+                        print(f"  📊 波形一致（作り直したMV）: 強一致率{strong_frac*100:.0f}%"
+                              f" / p80={p80:.2f} / 一致区間{match_ratio*100:.0f}%")
+                else:
+                    print(f"     → こちらも合わないので、別録音・別アレンジと判断します")
+        except Exception as _e:
+            print(f"  (補正方式の再照合に失敗: {_e})")
     _stage("波形照合")
     print(f"     （短いEdit/Hook/Introは“合う所が強ければ”同一音源。MV外の区間はフィラーに回します）")
 
