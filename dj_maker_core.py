@@ -1262,12 +1262,38 @@ def extract_mono_wav(src, dst, sr=11025, duration=None):
     cmd += ["-ar",str(sr),"-ac","1","-f","wav",str(dst)]
     run(cmd)
 
+_PHASE_NOTED = set()
+
 def wav_to_array_path(path, sr=11025, duration=None):
+    """音声を解析用のモノラル配列にする。
+    ★2026-12-18 左右の片方が逆位相（波形が上下反転）の音源に対応。
+      普通に左右を足すと、真ん中の音（ボーカル・ベース・キック）が打ち消し合って
+      消え、同じ録音どうしでも波形・メロディ・テンポが全部外れる
+      （実例の疑い: Money Money の公式MV。同じ版なのに波形p80=0.12・一直線度6%）。
+      左右の相関が強くマイナスなら、片方を反転してから足す。普通の曲は従来どおり。"""
     cmd = ["ffmpeg","-y","-i",str(path)]
     if duration: cmd += ["-t",str(duration)]
-    cmd += ["-f","s16le","-ac","1","-ar",str(sr),"-"]
+    cmd += ["-f","s16le","-ac","2","-ar",str(sr),"-"]
     raw = subprocess.run(cmd, capture_output=True).stdout
-    return np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+    st = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+    if st.size < 4:
+        return st
+    st = st[: (st.size // 2) * 2].reshape(-1, 2)
+    L, R = st[:, 0], st[:, 1]
+    try:
+        n = min(len(L), sr * 120)
+        a, b = L[:n] - L[:n].mean(), R[:n] - R[:n].mean()
+        den = float(np.sqrt((a * a).sum() * (b * b).sum())) + 1e-12
+        corr = float((a * b).sum()) / den
+    except Exception:
+        corr = 0.0
+    if corr < -0.30:
+        key = str(path)
+        if key not in _PHASE_NOTED:
+            _PHASE_NOTED.add(key)
+            print(f"     🔀 {Path(str(path)).name}: 左右の片方が逆位相（相関{corr:.2f}）→ 反転を戻して解析します")
+        return ((L - R) * 0.5).astype(np.float32)
+    return ((L + R) * 0.5).astype(np.float32)
 
 # ============================================================
 # オフセット検出（3手法）
@@ -4648,6 +4674,20 @@ def process_with_youtube(urls, music_path, loop_path, output_path, tmp_dir):
                 else:
                     print(f"  → リップシンクも弱い → MVをそのまま流します（別アレンジのため同期なし・口は合いません）")
             else:
+                # ★2026-12-18 原曲扱いの曲でも、MVをそのまま流す前に口パク合わせ(Pro)を
+                #   最後の手段として試す。以前はRemix扱いの曲だけが試せて、原曲扱いは
+                #   波形・メロディが外れると即「同期なし」になっていた。
+                #   実例: Money Money（ラップ）。ラップはメロディが少なくクロマで合わない
+                #   （0.89 / 一意性0.00）が、Pro は声の発音で合わせるのでラップ向き。
+                #   Pro には品質ゲートがあり、合わなければ従来どおり下の処理に進む。
+                if not remix_lipsync_attempted:
+                    remix_lipsync_attempted = True
+                    print(f"  ⚠️ クロマでも合わない（{cconf:.2f} / 一意性{cuniq:.2f}）"
+                          f"→ 最後の手段として口パク合わせ（声の発音で合わせる・数分かかります）を試します")
+                    if _try_vocal_lipsync(music_path, video_path, output_path,
+                                          tmp_dir, music_dur):
+                        return
+                    print("  → 口パク合わせでも確信が持てませんでした")
                 if _safe_end:
                     print(f"  ⚠️ クロマでも合わない（{cconf:.2f} / 一意性{cuniq:.2f}）→ 口元なし映像だけで安全側に仕上げます")
                 else:
