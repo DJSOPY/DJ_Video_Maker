@@ -187,6 +187,27 @@ djvm_dl(){  # djvm_dl <URL> <保存先>  （リトライ1回つき）
 #  毎週「更新したつもり」で古いまま残り、2026-11 時点で2人とも 2026.07.04（4か月前）
 #  だった。YouTube側の仕様が変わると、古い yt-dlp は全曲ダウンロードに失敗する。
 #  失敗した時は印を付けないので、次に起動した時にまた試す（1日1回まで）。
+# 時間制限つきで実行（macOS には timeout コマンドが無いので自前）。
+# 制限を超えたら止めて 124 を返す。呼び出し側は「失敗」として先へ進む。
+djvm_with_timeout(){   # djvm_with_timeout <秒> <コマンド...>
+    local secs="$1"; shift
+    "$@" &
+    local pid=$! i=0
+    while kill -0 "$pid" 2>/dev/null; do
+        if [ "$i" -ge "$secs" ]; then
+            pkill -TERM -P "$pid" 2>/dev/null
+            kill -TERM "$pid" 2>/dev/null
+            sleep 2
+            pkill -KILL -P "$pid" 2>/dev/null
+            kill -KILL "$pid" 2>/dev/null
+            wait "$pid" 2>/dev/null
+            return 124
+        fi
+        sleep 1; i=$((i+1))
+    done
+    wait "$pid"
+}
+
 djvm_update_ytdlp(){
     local yp before after py first tried vy vm ny nm age
     yp="$(command -v yt-dlp 2>/dev/null)"
@@ -204,9 +225,25 @@ djvm_update_ytdlp(){
         fi
     fi
     if [ -x "$DJVM_BIN/yt-dlp" ] && [ "$yp" = "$DJVM_BIN/yt-dlp" ]; then
-        djvm_install_static_ytdlp >/dev/null 2>&1
+        djvm_with_timeout 240 djvm_install_static_ytdlp >/dev/null 2>&1
     elif command -v brew >/dev/null 2>&1 && brew list yt-dlp >/dev/null 2>&1; then
-        brew upgrade yt-dlp >/dev/null 2>&1
+        # ★2026-12-18 brew upgrade yt-dlp はやめた。
+        #   brew は yt-dlp の部品（Python など）まで一緒に上げ始めることがあり、
+        #   画面に何も出さないまま10分以上止まって見えた（持ち主のMacで発生）。
+        #   brew の yt-dlp には触らず、ツール用の単体版（ダウンロードするだけ）を
+        #   最新に保つ。ツール本体は「PATH上」と「単体版」の新しい方を自動で使う。
+        local sv1 sage1=99
+        sv1="$("$DJVM_BIN/yt-dlp" --version 2>/dev/null)"
+        case "$sv1" in
+            [0-9][0-9][0-9][0-9].[0-9]*.*)
+                sy="${sv1%%.*}"; sm="${sv1#*.}"; sm="${sm%%.*}"
+                sage1=$(( (10#$(date +%Y) * 12 + 10#$(date +%m)) - (10#$sy * 12 + 10#$sm) ))
+                ;;
+        esac
+        if [ "$sage1" -ge 1 ]; then
+            echo "   （ツール用の yt-dlp をダウンロードします。最大4分・止まって見えても動いています）"
+            djvm_with_timeout 240 djvm_install_static_ytdlp >/dev/null 2>&1
+        fi
     else
         # pip版: yt-dlp 本体の1行目（#!/…/python）が、それを入れた python
         first="$(head -n 1 "$yp" 2>/dev/null)"
@@ -215,8 +252,8 @@ djvm_update_ytdlp(){
             "#!"*python*) py="${first#??}"; py="${py%% *}" ;;
         esac
         if [ -n "$py" ] && [ -x "$py" ]; then
-            "$py" -m pip install -q -U --retries 1 --timeout 20 "yt-dlp[default]" >/dev/null 2>&1 \
-              || "$py" -m pip install -q -U --user --retries 1 --timeout 20 "yt-dlp[default]" >/dev/null 2>&1
+            djvm_with_timeout 150 "$py" -m pip install -q -U --retries 1 --timeout 20 "yt-dlp[default]" >/dev/null 2>&1 \
+              || djvm_with_timeout 150 "$py" -m pip install -q -U --user --retries 1 --timeout 20 "yt-dlp[default]" >/dev/null 2>&1
         fi
         # ★pip版は更新が効かないMacがある（2026-11 ancさん: 2026.07.04 のまま全曲403）。
         #   しかも 2026.11.23 以降は Python 3.11 以上が必要。Python に頼らない
@@ -242,7 +279,7 @@ djvm_update_ytdlp(){
                     ;;
             esac
             if [ "$sage" -ge 2 ]; then
-                djvm_install_static_ytdlp >/dev/null 2>&1
+                djvm_with_timeout 240 djvm_install_static_ytdlp >/dev/null 2>&1
             fi
         fi
     fi
