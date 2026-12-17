@@ -3711,8 +3711,15 @@ def _wf_best_pos(m, video_audio, sr):
     # 誤って勝つのを防ぐ。窓エネルギーをクエリ側で下限クリップ → ncc は必ず ≤1。
     denom = np.sqrt(np.maximum(e_v[:n], e_m) * max(e_m, 1e-12)) + 1e-9
     ncc = c[:n] / denom
-    p = int(np.argmax(ncc))
-    return p / sr, float(ncc[p])
+    # ★2026-12-18 音全体の極性（上下）が反転している音源でも一致させる。
+    #   片方だけ反転なら wav_to_array_path が直すが、左右とも反転していると
+    #   同じ録音でも相関が -1 になり、プラス側の最大だけ見ていると 0点になる
+    #   （実例の疑い: Money Money。同じ版なのに波形p80=0.12・強一致0%）。
+    #   無関係な音どうしならプラスもマイナスも同じくらい小さいので、絶対値で見ても
+    #   誤一致は増えない。
+    a = np.abs(ncc)
+    p = int(np.argmax(a))
+    return p / sr, float(a[p])
 
 
 def waveform_track_plan(music_audio, video_audio, sr, music_dur, vid_dur,
