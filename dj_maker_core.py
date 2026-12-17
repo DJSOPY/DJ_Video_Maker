@@ -831,6 +831,17 @@ def extract_core_title(artist, title, full_name):
     if core_artist:
         core_artist = re.split(r'\s*(?:,|/|;|\bvs\.?\b|\bx\b|×|&|\bfeat\.?\b|\bft\.?\b|\bwith\b)\s*',
                                core_artist, flags=re.I)[0].strip()
+    # ファイル名が「曲名 - アーティスト」で、歌手名タグと最後のパートが同じなら、前半が曲名
+    if (" - " in s or " – " in s) and artist:
+        _parts = re.split(r'\s[-–]\s', s)
+        if len(_parts) >= 2 and _compact(_parts[-1]) == _compact(artist):
+            core_song = _parts[0].strip()
+    # ★2026-12-18 DJ用ファイル名の末尾のBPM（例「Bang Bang (Dirty Intro) 90」）を外す。
+    #   残すと曲名「Bang Bang 90」でタイトル照合が全滅し、再生数だけで
+    #   別人の「Tracy Chapman - Bang Bang Bang」を掴んでいた。
+    _m = re.match(r'^(.*\S)\s+(\d{2,3})$', core_song.strip())
+    if _m and 60 <= int(_m.group(2)) <= 200 and len(_m.group(1).strip()) >= 2:
+        core_song = _m.group(1)
     return core_artist, core_song.strip()
 
 def strip_filename_noise(text):
@@ -869,8 +880,18 @@ def title_match_score(query, result_title):
     return len(q_words & t_words) / len(q_words)
 
 def _compact(s):
-    """英数字だけに圧縮（"UCHIDA 1" と "UCHIDA1" を同一視するため）"""
-    return re.sub(r'[^a-z0-9]', '', (s or "").lower())
+    """記号と空白を除いて圧縮（"UCHIDA 1" と "UCHIDA1" を同一視するため）。
+    ★2026-12-18 以前は英数字以外を全部消していたので、「告白」のような日本語の
+      曲名は空文字になり、「タイトルに曲名が入っているか」の確認が素通りだった。
+      文字はどの言語でも残す（記号・空白・アンダースコアだけ消す）。"""
+    return re.sub(r'[\W_]+', '', (s or "").lower())
+
+
+def _name_usable(c):
+    """圧縮した名前が照合に使える長さか（英数字は3文字以上、日本語等は2文字以上）"""
+    if not c:
+        return False
+    return len(c) >= (3 if c.isascii() else 2)
 
 # 「別バージョン」を示す語（=自分の曲でなければ原曲MVを優先するため減点する）
 OTHER_VERSION_MARKERS = (
@@ -883,7 +904,7 @@ OTHER_VERSION_MARKERS = (
 
 # ライブ/アコースティック等の"実演"動画：別歌唱・観客カットで口パク同期に不向き。
 # 公式アップでも本物MVより必ず下げる（"Official Live"対策）。語境界で誤爆回避（alive/deliver等）。
-PERFORMANCE_RE = re.compile(r"\b(live|acoustic|unplugged|in concert|concert|tour)\b", re.I)
+PERFORMANCE_RE = re.compile(r"\b(live|acoustic|unplugged|in concert|concert|tour|first take)\b", re.I)
 
 # MV選定：タイトル妥当性のしきい値＆「本物MV」とみなす最低再生数
 MV_TIER_MIN = 0.6          # この一致以上の候補は「タイトル妥当」→その中で再生数最多を本物MVとする
@@ -902,6 +923,9 @@ TEMPO_ADJUST_MIN_LOCK = 0.20
 #   掴むことがあるため、候補音声をオンセット波形照合して一致しなければ次候補へ回す。
 #   複数候補がある自動選択時のみ作動。URL直接指定時は確認しない（ユーザー指定を尊重）。
 _AUTO_VERIFY_CANDIDATES = True
+
+# smart_search_mv の結果で「曲名入りのタイトルが1つも無かった」か（choose_video が見る）
+_LAST_SEARCH_NAME_MISSING = False
 
 def smart_search_mv(full_name, n=5, artist="", title=""):
     """
@@ -945,10 +969,29 @@ def smart_search_mv(full_name, n=5, artist="", title=""):
     #   ・ユーザーの“その曲の正確なRemix”MVが見つかればそれを最優先（+1.0）
     #   ・それ以外は「原曲MV（別バージョン語を含まない）」を優先する
     _cs = _compact(core_song) if core_song else ""
+    _ca = _compact(core_artist) if core_artist else ""
+    # タグに曲名がある＝「どちらが曲名か」が分かっている。ファイル名だけの時は
+    # 「アーティスト - 曲名」か「曲名 - アーティスト」か分からない。
+    _order_known = bool(title and title.strip())
+    def _name_variants(name):
+        # 「Watson, Jin Dogg, ANARCHY」→ ["watsonjindogganarchy", "watson"]
+        if not name:
+            return []
+        first = re.split(r'\s*(?:,|/|;|\bvs\.?\b|\bx\b|×|&|\bfeat\.?\b|\bft\.?\b|\bwith\b)\s*',
+                         name, flags=re.I)[0]
+        out = []
+        for v in (_compact(name), _compact(first)):
+            if v and v not in out:
+                out.append(v)
+        return out
+    _csv = _name_variants(core_song)
+    _cav = _name_variants(core_artist)
+    global _LAST_SEARCH_NAME_MISSING
+    _LAST_SEARCH_NAME_MISSING = False
     def cand_score(t):
         base = title_match_score(match_ref, t)
         # スペース/桁つき表記の揺れ対策（"UCHIDA 1" ⇔ "UCHIDA1"）
-        if _cs and len(_cs) >= 3 and _cs in _compact(t):
+        if _name_usable(_cs) and _cs in _compact(t):
             base = max(base, 0.7)
         # ユーザーが指定した、その曲の正確なRemixのMVなら最優先
         if is_remix and title_match_score(clean_full, t) >= 0.6:
@@ -977,8 +1020,10 @@ def smart_search_mv(full_name, n=5, artist="", title=""):
     def _is_exact_remix(t):
         return is_remix and title_match_score(clean_full, t) >= 0.6
 
+    _LAST_SEARCH_NAME_MISSING_LOCAL = [False]
     def _pick(items):
         cands = list(items)
+        _LAST_SEARCH_NAME_MISSING_LOCAL[0] = False
         if not cands:
             return [], -1.0
         # 1) ユーザー指定の正確なRemix MVが居れば最優先（再生数より上）
@@ -993,13 +1038,38 @@ def smart_search_mv(full_name, n=5, artist="", title=""):
         #      「Loyal」を再生数だけで掴んでしまう（実際に起きた）。
         #      曲名(_cs)が3文字以上あるなら、タイトルに曲名を含む候補だけを
         #      再生数勝負に参加させる。含む候補が無ければ従来どおり全候補で妥協。
-        def _has_song_name(r):
-            return bool(_cs and len(_cs) >= 3 and _cs in _compact(r["title"]))
+        # ★2026-12-18 曲名と歌手名の「両方」がタイトルに入っている候補を最優先。
+        #   ファイル名が「曲名 - アーティスト」の時に、ツールは「アーティスト - 曲名」と
+        #   読んでしまい、歌手名を曲名として照合していた。その歌手の動画は全部
+        #   「曲名を含む」扱いになり、再生数の多い別曲を掴んだ
+        #   （実例: 告白 - Ayumu Imazu → 「結び」、KATTARINA - LANA → 「TURN IT UP」）。
+        #   両方を含む候補なら、どちらが曲名でも正しい。
+        def _has(r, c):
+            # c は名前の候補リスト（全体／先頭の1人だけ）。どれか1つでもタイトルに入っていれば可
+            t = _compact(r["title"])
+            return any(_name_usable(x) and x in t for x in (c if isinstance(c, list) else [c]))
+        both = [r for r in cands if _has(r, _csv) and _has(r, _cav)]
+        named = []
+        if both:
+            named = both
+        elif _order_known:
+            named = [r for r in cands if _has(r, _csv)]
+        else:
+            # どちらが曲名か分からない → 候補タイトルに「出てくる数が少ない方」を曲名とみなす
+            # （歌手名はその人の動画すべてに出るが、曲名はその曲の動画にしか出ない）
+            halves = [c for c in (_csv, _cav) if any(_name_usable(x) for x in c)]
+            if halves:
+                rare = min(halves, key=lambda c: sum(1 for r in cands if _has(r, c)))
+                named = [r for r in cands if _has(r, rare)]
+        if named:
+            good = [r for r in named if cand_score(r["title"]) >= MV_TIER_MIN] or named
+            good.sort(key=lambda r: (r.get("views", 0), cand_score(r["title"])), reverse=True)
+            return good, cand_score(good[0]["title"])
+        # 曲名入りの候補が1つも無い＝別の曲を掴む恐れが高い（呼び出し側で警告/スキップ）
+        _LAST_SEARCH_NAME_MISSING_LOCAL[0] = bool(
+            any(_name_usable(x) for x in _csv) if _order_known
+            else any(_name_usable(x) for x in _csv + _cav))
         plausible = [r for r in cands if cand_score(r["title"]) >= MV_TIER_MIN]
-        if _cs and len(_cs) >= 3:
-            named = [r for r in plausible if _has_song_name(r)]
-            if named:
-                plausible = named   # 曲名を含む候補があるなら、それだけで選ぶ
         if plausible:
             plausible.sort(key=lambda r: (r.get("views", 0), cand_score(r["title"])), reverse=True)
             return plausible, cand_score(plausible[0]["title"])
@@ -1043,6 +1113,7 @@ def smart_search_mv(full_name, n=5, artist="", title=""):
 
     if best is None:
         return [], best_query, False
+    _LAST_SEARCH_NAME_MISSING = bool(_LAST_SEARCH_NAME_MISSING_LOCAL[0])
     used_remix = is_remix and (title_match_score(clean_full, best[0]["title"]) >= 0.6)
     return best, best_query, used_remix
 
@@ -1156,6 +1227,18 @@ def choose_video(music_path):
 
     def _url(r): return f"https://www.youtube.com/watch?v={r['id']}"
     all_urls = [_url(r) for r in results]   # best-first（静止画なら順に次を試す）
+
+    # ★2026-12-18 曲名がタイトルに入った動画が1つも見つからない時は、
+    #   再生数だけで「同じ歌手の別の曲」を掴んで作ってしまうより、はっきり知らせる。
+    #   ファイル名だけ（タグなし）で曲名と歌手名の順番も分からない時は、Web版では
+    #   この曲をスキップする（間違ったMVで黙って完成させない）。
+    if _LAST_SEARCH_NAME_MISSING:
+        print(f"  ⚠️ 曲名がタイトルに入ったMVが見つかりません（いちばん近い候補: {results[0]['title']}）")
+        if os.environ.get("DJVM_WEB") == "1" and not (title and title.strip() and artist):
+            print("     → 別の曲のMVで作ってしまうのを防ぐため、この曲はスキップします。"
+                  "URL欄にYouTubeのURLを貼ると確実に作れます。")
+            raise RuntimeError("曲名が一致するMVが見つかりませんでした（URL欄にURLを貼ると確実です）")
+        print("     → 別の曲の可能性があります。違っていたら URL欄 にMVのURLを貼って作り直してください。")
 
     # Edit/Remixも自動で上位候補を採用（Enter不要）。候補は表示だけする。
     if is_remix:
