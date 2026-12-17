@@ -884,7 +884,10 @@ def _compact(s):
     ★2026-12-18 以前は英数字以外を全部消していたので、「告白」のような日本語の
       曲名は空文字になり、「タイトルに曲名が入っているか」の確認が素通りだった。
       文字はどの言語でも残す（記号・空白・アンダースコアだけ消す）。"""
-    return re.sub(r'[\W_]+', '', (s or "").lower())
+    # ★macOS のファイル名は濁点が分かれた形（NFD:「ひ」+「゛」）で来る。YouTube の
+    #   タイトル（NFC:「び」）と比べる前に必ず揃える（揃えないと「結び」が一致しない）。
+    import unicodedata as _ud
+    return re.sub(r'[\W_]+', '', _ud.normalize("NFKC", s or "").lower())
 
 
 def _name_usable(c):
